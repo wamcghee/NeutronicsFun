@@ -51,7 +51,7 @@ println("Loading cross sections")
 # almost no neutrons, so scattering up out of the thermal group is left out.
 # Raise E_thermal if the materials are much hotter than that.
 E_thermal = 0.625
-E_grid = vcat(1e-5, E_thermal, exp10.(0:7))
+E_grid = vcat(1e-5, E_thermal, exp10.(0:3.5:7))
 E_grid_n = length(E_grid) - 1
 # XS_Table[material ID][type], e.g. XS_Table["fuel"]["S_1->2"]
 # D is in cm, the others are macroscopic cross sections in 1/cm
@@ -117,15 +117,15 @@ end
 # Geometry definition
 println("Defining geometry")
 
-x_min = -200.0
-x_max = 200.0
-y_min = -200.0
-y_max = 200.0
-z_min = -200.0
-z_max = 200.0
+x_min = -100.0
+x_max = 100.0
+y_min = -100.0
+y_max = 100.0
+z_min = -100.0
+z_max = 100.0
 
 
-r_core = 150.0
+r_core = 60.0
 pitch = 20.0
 r_pin = 5.0
 
@@ -192,7 +192,91 @@ figure()
 plot_universe("Root", "z", 0, x_min, x_max, 400, y_min, y_max, 400)
 println("Making plot 2")
 figure()
-plot_universe("Root", "x", 0, y_min, y_max, 40, z_min, z_max, 40)
+plot_universe("Root", "x", -10, y_min, y_max, 100, z_min, z_max, 100)
+
+x_grid = vcat(
+	collect(x_min:5:-r_core), 
+	collect(-r_core:2:r_core), 
+	collect(r_core:5:x_max))
+y_grid = vcat(
+	collect(y_min:5:-r_core), 
+	collect(-r_core:2:r_core), 
+	collect(r_core:5:y_max))
+z_grid = vcat(
+	collect(z_min:5:-r_core), 
+	collect(-r_core:2:r_core), 
+	collect(r_core:5:z_max))
+
+nx = length(x_grid)-1
+ny = length(y_grid)-1
+nz = length(z_grid)-1
+nE = length(E_grid)-1
+
+dx = diff(x_grid)
+dy = diff(y_grid)
+dz = diff(z_grid)
+
+x_point = x_grid[1:end-1] + dx/2
+y_point = y_grid[1:end-1] + dy/2
+z_point = z_grid[1:end-1] + dz/2
+
+function matrix_idx(xi, yi, zi, Ei)
+	return Ei + (zi - 1)*nE + (yi - 1)*nE*nz + (xi - 1)*nE*nz*ny
+end
+
+Ai_indexes = Int64[]
+Aj_indexes = Int64[]
+A_values = Float64[]
+Mi_indexes = Int64[]
+Mj_indexes = Int64[]
+M_values = Float64[]
+
+function set_A(i, j, value)
+	push!(Ai_indexes, i)
+	push!(Aj_indexes, j)
+	push!(A_values, value)
+end
+
+function set_M(i, j, value)
+	push!(Mi_indexes, i)
+	push!(Mj_indexes, j)
+	push!(M_values, value)
+end
 
 
+println("Writing matrices")
+for xi = 1:nx
+	x = (x_grid[xi] + x_grid[xi+1])
+	for yi = 1:ny
+		for zi = 1:nz
+			# Determine material
+			cell_ID = get_cell_ID("Root", x_point[xi], y_point[yi], z_point[zi])
+            material_ID = Cell_Table[cell_ID].fill
+			for Ei = 1:nE
+				x = XS_Table[material_ID]["D_$Ei"]
+				idx = matrix_idx(xi, yi, zi, Ei)
+				set_A(matrix_idx(xi, yi, zi, Ei), matrix_idx(xi, yi, zi, Ei), 1)
+			end
+		end
+	end
+	println(xi/nx)
+end
 
+A = sparse(Ai_indexes, Aj_indexes, A_values)
+dropzeros!(A)
+M = sparse(Mi_indexes, Mj_indexes, M_values)
+dropzeros!(M)
+
+#=
+    for bin = 1:bins(zone)
+            n = n + 1;
+            A(n, n) = dxs(n)*(A1 + S12); % Diagonal, fast
+            A(n + bins_total, n + bins_total) = dxs(n)*A2; % Diagonal, thermal
+            A(n + bins_total, n) = -dxs(n)*S12; % Scattering into thermal
+            M(n, n) = dxs(n)*NF1; % Fast fission
+            M(n, n + bins_total) = dxs(n)*NF2; % Thermal fission
+            D(n) = D1/dxs(n); % Diffusion, fast
+            D(n + bins_total) = D2/dxs(n); % Diffusion, thermal
+        end        
+    end
+=#
