@@ -321,7 +321,7 @@ for xi = 1:nx
 
 				# Downscattering
 				for Ej = Ei+1 : nE
-					set_A(matrix_idx(xi, yi, zi, Ej), idx, V*XS_Table[material_ID]["S_$(Ei)->$(Ej)"])
+					set_A(matrix_idx(xi, yi, zi, Ej), idx, -V*XS_Table[material_ID]["S_$(Ei)->$(Ej)"])
 				end
 
 				# Fission
@@ -341,35 +341,34 @@ M = sparse(Mi_indexes, Mj_indexes, M_values)
 
 
 println("Solving")
-L = tril(A)
-U = triu(A, 1)
 
-Phi = ones(nx*ny*nz*nE)
-MPhi = M*Phi
-denom = sum(MPhi)
-k = 1
-dk = 1
-conv = 1
+function solve_k(A, M; w = 1.85, tol = 1e-5, max_iter = 2000)
+	# Splitting A = L + U. w = 1 is Gauss-Seidel, 1 < w < 2 over-relaxes (SOR)
+	D = Diagonal(A)
+	L = tril(A, -1) + D/w
+	U = triu(A, 1) + (1 - 1/w)*D
 
-iter = 0
+	Phi = ones(size(A, 1))
+	MPhi = M*Phi
+	k = 1.0
+	for iter = 1:max_iter
+		Phi_new = L \ (MPhi/k - U*Phi)
+		MPhi_new = M*Phi_new
+		k_new = k * sum(MPhi_new)/sum(MPhi)
 
-while conv > 0.00001
-	Phi_new = L \ ((1/k)*M*Phi - U*Phi)
-	Phi_new = [maximum([n, 0]) for n in Phi_new]
-	MPhi_new = M*Phi_new
-	numer = sum(MPhi_new)
-	k_new = numer/denom
-	conv = abs(k_new/k - 1)
-	Phi = Phi_new
-	demon = numer
-	MPhi = MPhi_new
-	k = k_new
-	iter += 1
-	println("Iteration $(iter): $(k)")
-	if iter > 500
-		break
+		k_conv = abs(k_new/k - 1)
+		Phi_conv = norm(Phi_new - Phi)/norm(Phi_new)
+		Phi, MPhi, k = Phi_new, MPhi_new, k_new
+		iter % 50 == 0 && println("Iteration $iter: k = $k, flux change = $Phi_conv")
+		if k_conv < tol && Phi_conv < tol
+			println("Converged after $iter iterations: k = $k")
+			return k, Phi
+		end
 	end
+	error("Not converged after $max_iter iterations")
 end
+
+k, Phi = solve_k(A, M)
 
 
 Flux = permutedims(reshape(Phi, (nE, nz, ny, nx)), (4, 3, 2, 1))
