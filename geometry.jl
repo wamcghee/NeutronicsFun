@@ -1,13 +1,10 @@
 module geometry
 
-using ..materials
-using PyPlot
-
 export Trans, Trans_Table, define_Trans,
     Surface, Surface_Table, define_Surface,
     Cell, Cell_Table, define_Cell,
     Universe, Universe_Table, define_Universe, ROOT_UNIVERSE,
-    get_cell_ID, plot_universe, absolute_position,
+    get_cell_ID, material_map, absolute_position,
     surface_distance, surface_inside, surface_bounds
 
 #=
@@ -20,7 +17,7 @@ mutable struct Trans
     params::Vector{Float64}
 end
 
-Trans_Table = Dict()
+const Trans_Table = Dict{String, Trans}()
 
 function define_Trans(
     ID::String,
@@ -40,12 +37,12 @@ Surfaces
 =#
 
 mutable struct Surface
-    type::String
+    type::Symbol        # :cyl for "cyl". Symbols are much faster to compare
     params::Vector{Float64}
     trans::Vector{String}
 end
 
-Surface_Table = Dict()
+const Surface_Table = Dict{String, Surface}()
 
 function define_Surface(
     ID::String,
@@ -53,8 +50,9 @@ function define_Surface(
     params::Vector,
     trans::Vector = []
     )
-    surf = Surface(type, convert.(Float64, params), trans)
+    surf = Surface(Symbol(type), convert.(Float64, params), trans)
     Surface_Table[ID] = surf
+    forget_resolved_cells()
     return surf
 end
 
@@ -73,7 +71,7 @@ mutable struct Cell
     trans::Vector{String}
 end
 
-Cell_Table = Dict()
+const Cell_Table = Dict{String, Cell}()
 
 function define_Cell(
     ID::String,
@@ -85,6 +83,7 @@ function define_Cell(
     )
     cell = Cell(surfs_within, surfs_outside, fill_type, fill, trans)
     Cell_Table[ID] = cell
+    forget_resolved_cells()
     return cell
 end
 
@@ -99,7 +98,7 @@ mutable struct Universe
     trans::Vector{String}
 end
 
-Universe_Table = Dict()
+const Universe_Table = Dict{String, Universe}()
 
 function define_Universe(
     ID::String,
@@ -108,11 +107,86 @@ function define_Universe(
     )
     universe = Universe(cells, trans)
     Universe_Table[ID] = universe
+    forget_resolved_cells()
     return universe
 end
 
 ROOT_UNIVERSE = "Root"
 
+
+#=
+--------------------------------------------------------------------------------
+Resolved cells
+
+Looking up every surface by name at every point is slow. The first time a
+universe is searched, its cells are stored here with their surfaces in place of
+the names. Each surface is kept with its bounds, so that a point far from it is
+ruled out quickly. Defining a surface, cell or universe clears the store, so
+definitions can come in any order. Use the define functions to make changes:
+editing a Surface or Cell directly is not noticed.
+--------------------------------------------------------------------------------
+=#
+
+struct BoundedSurface
+    low::NTuple{3, Float64}
+    high::NTuple{3, Float64}
+    surf::Surface
+end
+
+function BoundedSurface(surfID::String)
+    surf = Surface_Table[surfID]
+    low, high = surface_bounds(surf)
+    # Slightly larger, to be safe from rounding
+    return BoundedSurface(Tuple(low .- 1e-9 .* (1 .+ abs.(low))),
+                          Tuple(high .+ 1e-9 .* (1 .+ abs.(high))), surf)
+end
+
+function surface_inside(b::BoundedSurface, x, y, z)
+    # & instead of && avoids branches, which is faster here
+    near = (b.low[1] <= x) & (x <= b.high[1]) &
+           (b.low[2] <= y) & (y <= b.high[2]) &
+           (b.low[3] <= z) & (z <= b.high[3])
+    return near && surface_inside(b.surf, x, y, z)
+end
+
+struct ResolvedCell
+    ID::String
+    surfs_within::Vector{BoundedSurface}
+    surfs_outside::Vector{BoundedSurface}
+    fills_universe::Bool
+    fill::String
+end
+
+# The Dict is replaced and never changed, so threads can read it without a lock
+const Resolved_Table = Ref(Dict{String, Vector{ResolvedCell}}())
+const Resolved_Lock = ReentrantLock()
+
+function forget_resolved_cells()
+    lock(Resolved_Lock) do
+        Resolved_Table[] = Dict{String, Vector{ResolvedCell}}()
+    end
+end
+
+function resolved_cells(uniID::String)
+    # The cells of a universe, with their surfaces
+    stored = get(Resolved_Table[], uniID, nothing)
+    return isnothing(stored) ? resolve_cells(uniID) : stored
+end
+
+function resolve_cells(uniID::String)
+    haskey(Universe_Table, uniID) ||
+        throw(ArgumentError("No universe named $uniID is defined."))
+    resolve(ID, cell) = ResolvedCell(ID,
+                                     BoundedSurface.(cell.surfs_within),
+                                     BoundedSurface.(cell.surfs_outside),
+                                     cell.fill_type != "material",
+                                     cell.fill)
+    lock(Resolved_Lock) do
+        cells = [resolve(ID, Cell_Table[ID]) for ID in Universe_Table[uniID].cells]
+        Resolved_Table[] = merge(Resolved_Table[], Dict(uniID => cells))
+        return cells
+    end
+end
 
 
 #=
@@ -127,138 +201,152 @@ function get_cell_ID(
     y::Number,
     z::Number,
     track_nesting::Bool = false,
-    nesting::Vector{Any} = [])
+    nesting::Union{Nothing, Vector{Any}} = nothing)
+    #=
+    Find the cell at a point. The first cell in the universe's list that contains
+    the point is used, searching inside it if it is filled with a universe.
 
-    # Check that universe exists
-    if ~haskey(Universe_Table, uniID)
-        throw(ArgumentError("No universe named $uniID is defined.\n $nesting"))
-        return nothing
+    :param uniID: universe to look in
+    :param track_nesting: also return the (universe, cell) pairs passed through
+    :return: cell ID, or (cell ID, nesting)
+    =#
+    if track_nesting && isnothing(nesting)
+        nesting = Any[]
     end
 
-    # Get universe information
-    universe = Universe_Table[uniID]
-
     # Check each cell in the universe
-    for cellID in universe.cells
-        cell = Cell_Table[cellID]
-        inside = true
+    for cell in resolved_cells(uniID)
+        inside_cell(cell, x, y, z) || continue
 
-        # Check inside surfaces
-        for surfID in cell.surfs_within
-            surf = Surface_Table[surfID]
-            if ! surface_inside(surf, x, y, z)
-                inside = false
-                break
-            end
+        # Add universe and cell to nesting
+        if track_nesting
+            push!(nesting, (uniID, cell.ID))
         end
-        # Check outside surfaces
-        for surfID in cell.surfs_outside
-            surf = Surface_Table[surfID]
-            if surface_inside(surf, x, y, z)
-                inside = false
-                break
-            end
+        # Base case, fill is material
+        if !cell.fills_universe
+            return track_nesting ? (cell.ID, nesting) : cell.ID
         end
-
-        # Return the contents of the cell
-        if inside
-            # Add universe and cell to nesting
-            if track_nesting
-                push!(nesting, (uniID, cellID))
-            end
-            # Base case, fill is material
-            if cell.fill_type == "material"
-                if track_nesting
-                    return cell_ID, nesting
-                else
-                    return cellID
-                end
-            # Recursive case, fill is another universe
-            else
-                # Transform coordinates
-                new_uni = Universe_Table[cell.fill]
-                for idx = length(new_uni.trans):-1:1
-                    transID = new_uni.trans[idx]
-                    trans = Trans_Table[transID]
-                    x, y, z = transform(trans, -1, x, y, z)
-                end
-                if track_nesting
-                    return get_cell_ID(cell.fill, x, y, z, true, nesting)
-                else
-                    return get_cell_ID(cell.fill, x, y, z)
-                end
-            end
-        end
+        # Recursive case, fill is another universe
+        # Transform coordinates
+        point = undo_transformations(Universe_Table[cell.fill].trans, x, y, z)
+        return get_cell_ID(cell.fill, point..., track_nesting, nesting)
     end
 
     # Tell user if a void exists.
     throw(ArgumentError("No cell at position $x, $y, $z in universe $uniID."))
 end
 
+function undo_transformations(transIDs, x, y, z)
+    # Apply transformations in reverse order to the coordinates
+    for idx = length(transIDs):-1:1
+        x, y, z = transform(Trans_Table[transIDs[idx]], -1, x, y, z)
+    end
+    return x, y, z
+end
 
-#-------------------------------------------------------------------------------
-
-function cross_product(u, v)
-    a = u[2]*v[3] - u[3]*v[2]
-    b = -u[1]*v[3] + u[3]*v[1]
-    c = u[1]*v[2] - u[2]*v[1]
-    return [a b c]
+function inside_cell(cell::ResolvedCell, x, y, z)
+    for surf in cell.surfs_within
+        surface_inside(surf, x, y, z) || return false
+    end
+    for surf in cell.surfs_outside
+        surface_inside(surf, x, y, z) && return false
+    end
+    return true
 end
 
 
 #-------------------------------------------------------------------------------
 
-function plot_universe(
-    uniID::String,
-    axis0::Any,
-    axis0_pos::Number,
-    axis1_min::Number,
-    axis1_max::Number,
-    axis1_res::Number,
-    axis2_min::Number,
-    axis2_max::Number,
-    axis2_res::Number)
+function surface_mask(surf::Surface, x, y, z)
+    #=
+    Marks the points of a grid that are inside a surface. Only the points within
+    the bounds of the surface are tested, so small surfaces are cheap.
 
-    axis1_grid = collect(axis1_min : (axis1_max - axis1_min) / axis1_res : axis1_max)
-    axis2_grid = collect(axis2_min : (axis2_max - axis2_min) / axis2_res : axis2_max)
-    image = zeros(Int64, axis2_res, axis1_res, 3)
-
-    if axis0 == "x"
-        axis0 = [1 0 0]
-        axis1 = [0 1 0]
-        axis2 = [0 0 1]
-    elseif axis0 == "y"
-        axis0 = [0 1 0]
-        axis1 = [1 0 0]
-        axis2 = [0 0 1]
-    elseif axis0 == "z"
-        axis0 = [0 0 1]
-        axis1 = [1 0 0]
-        axis2 = [0 1 0]
-    elseif length(axis0) != 3
-        throw(ArgumentError("Axis must be string x, y, z, or a vetor of length 3."))
-    elseif (axis0.==0) != [1 0 1]
-        axis0 = axis0 / (axis0[1]^2 + axis0[2]^2 + axis0[3]^2)^0.5
-        axis1 = cross_product(axis0, [0 1 0])
-        axis2 = cross_product(axis0, axis1)
-    else
-        axis0 = axis0 / (axis0[1]^2 + axis0[2]^2 + axis0[3]^2)^0.5
-        axis1 = cross_product(axis0, [1 0 0])
-        axis2 = cross_product(axis0, axis1)
+    :param x, y, z: ascending coordinates of the grid points along each axis
+    :return: BitArray{3}, true where (x[i], y[j], z[k]) is inside
+    =#
+    low, high = surface_bounds(surf)
+    # One extra point on each side guards against rounding in the bounds
+    function near(points, lo, hi)
+        first = max(1, searchsortedfirst(points, lo) - 1)
+        last = min(length(points), searchsortedlast(points, hi) + 1)
+        return first:last
     end
+    mask = falses(length(x), length(y), length(z))
+    for k in near(z, low[3], high[3]), j in near(y, low[2], high[2]), i in near(x, low[1], high[1])
+        mask[i, j, k] = surface_inside(surf, x[i], y[j], z[k])
+    end
+    return mask
+end
 
-    for i = 1:axis2_res
-        println(i / axis2_res)
-        for j = 1:axis1_res
-            point = axis0*axis0_pos + axis1*axis1_grid[j] + axis2*axis2_grid[i]
-            cell_ID = get_cell_ID(uniID, point[1], point[2], point[3])
-            material_ID = Cell_Table[cell_ID].fill
-            image[i, j, :] = Material_Table[material_ID].color
+
+function material_map(uniID::String, x, y, z)
+    #=
+    Find the material at every point of a grid. Gives the same answer as calling
+    get_cell_ID at each point, but tests each surface once for the whole grid and
+    combines the results, instead of searching the cells again at every point.
+
+    :param uniID: universe to look in
+    :param x, y, z: ascending coordinates of the grid points along each axis
+    :return IDs: Vector of the material IDs that were found
+    :return map: Array of integers, IDs[map[i, j, k]] is at (x[i], y[j], z[k])
+    =#
+    # One type for every kind of input, so Julia compiles the search only once
+    x, y, z = Vector{Float64}.((x, y, z))
+    all(issorted, (x, y, z)) || throw(ArgumentError("Grid points must be ascending."))
+    IDs = String[]
+    map = zeros(Int, length(x), length(y), length(z))
+    masks = Dict{String, BitArray{3}}()
+    fill_universe!(map, IDs, masks, uniID, trues(size(map)), x, y, z)
+    return IDs, map
+end
+
+function fill_universe!(map, IDs, masks, uniID, region, x, y, z)
+    # Set map at the points of region, all of which are in universe uniID
+    haskey(Universe_Table, uniID) ||
+        throw(ArgumentError("No universe named $uniID is defined."))
+    mask(surfID) = get!(() -> surface_mask(Surface_Table[surfID], x, y, z), masks, surfID)
+
+    # As in get_cell_ID, the first cell in the list that contains a point wins
+    remaining = copy(region)
+    for cellID in Universe_Table[uniID].cells
+        cell = Cell_Table[cellID]
+        inside = copy(remaining)
+        for surfID in cell.surfs_within
+            inside .&= mask(surfID)
         end
+        for surfID in cell.surfs_outside
+            inside .&= .!mask(surfID)
+        end
+        any(inside) || continue
+
+        if cell.fill_type == "material"
+            map[inside] .= material_number!(IDs, cell.fill)
+        elseif isempty(Universe_Table[cell.fill].trans)
+            fill_universe!(map, IDs, masks, cell.fill, inside, x, y, z)
+        else
+            # The points are no longer on a grid once transformed
+            for I in findall(inside)
+                found = get_cell_ID(uniID, x[I[1]], y[I[2]], z[I[3]])
+                map[I] = material_number!(IDs, Cell_Table[found].fill)
+            end
+        end
+        remaining .&= .!inside
     end
 
-    #return image
-    imshow(image, extent = [axis1_min, axis1_max, axis2_min, axis2_max])
+    # Tell user if a void exists.
+    if any(remaining)
+        i, j, k = Tuple(findfirst(remaining))
+        throw(ArgumentError("No cell at position $(x[i]), $(y[j]), $(z[k]) in universe $uniID."))
+    end
+end
+
+function material_number!(IDs, ID)
+    # Position of ID in IDs, adding it if it is new
+    n = findfirst(==(ID), IDs)
+    isnothing(n) || return n
+    push!(IDs, ID)
+    return length(IDs)
 end
 
 
@@ -304,95 +392,39 @@ Surface Bounds
 =#
 
 function surface_bounds(surf::Surface)
+    #=
+    Corners of a box that holds everything inside the surface. Sides that are not
+    bounded, or not known, are infinite.
 
-    #---------------------------------------------------------------------------
-    if surf.type == "inf"
-        xL = -Inf
-        yL = -Inf
-        zL = -Inf
-        xH = Inf
-        yH = Inf
-        zH = Inf
+    :return: [x, y, z] of the low corner, [x, y, z] of the high corner
+    =#
+    low = [-Inf, -Inf, -Inf]
+    high = [Inf, Inf, Inf]
 
-    #---------------------------------------------------------------------------
-    elseif surf.type == "px"
-        X = params[1]
-        xL = X
-        yL = -Inf
-        zL = -Inf
-        xH = X
-        yH = Inf
-        zH = Inf
-
-    #---------------------------------------------------------------------------
-    elseif surf.type == "py"
-        Y = params[1]
-        xL = -Inf
-        yL = Y
-        zL = -Inf
-        xH = Inf
-        yH = Y
-        zH = Inf
-
-    #---------------------------------------------------------------------------
-    elseif surf.type == "pz"
-        Z = params[1]
-        xL = -Inf
-        yL = -Inf
-        zL = Z
-        xH = Inf
-        yH = Inf
-        zH = Z
-
-    #---------------------------------------------------------------------------
-    elseif surf.type == "planeEQ"
-        xL = -Inf
-        yL = -Inf
-        zL = -Inf
-        xH = Inf
-        yH = Inf
-        zH = Inf
-
-    #---------------------------------------------------------------------------
-    elseif surf.type == "planePts"
-        xL = -Inf
-        yL = -Inf
-        zL = -Inf
-        xH = Inf
-        yH = Inf
-        zH = Inf
-
-    #---------------------------------------------------------------------------
-    elseif surf.type == "box"
-        x1, x2, y1, y2, z1, z2 = surf.params
-        x1 = -Inf
-        y1 = -Inf
-        z1 = -Inf
-        x2 = Inf
-        y2 = Inf
-        z2 = Inf
-
-    #---------------------------------------------------------------------------
-    elseif surf.type == "cylz" || surf.type == "cyl"
-        if length(surf.params) == 3
-            x0, y0, r = surf.params
-            z0 = -Inf
-            z1 = Inf
-        elseif length(surf.params) == 5
-            x0, y0, r, z0, z1 = surf.params
-        end
-        xL = x0 - r
-        yL = y0 - r
-        zL = z0 - r
-        xH = x0 + r
-        yH = y0 + r
-        zH = z0 + r
+    # Transformations won't really work for extrema due to rotations...
+    if !isempty(surf.trans)
+        return low, high
     end
 
-    #---------------------------------------------------------------------------
-    # Transformations won't realy work for extrema due to rotations...
-    return [xL, yL, zL], [xH, yH, zH]
-
+    if surf.type == :px
+        high[1] = surf.params[1]
+    elseif surf.type == :py
+        high[2] = surf.params[1]
+    elseif surf.type == :pz
+        high[3] = surf.params[1]
+    elseif surf.type == :box
+        x1, x2, y1, y2, z1, z2 = surf.params
+        low = [min(x1, x2), min(y1, y2), min(z1, z2)]
+        high = [max(x1, x2), max(y1, y2), max(z1, z2)]
+    elseif surf.type == :cylz || surf.type == :cyl
+        x0, y0, r = surf.params
+        low[1:2] = [x0 - r, y0 - r]
+        high[1:2] = [x0 + r, y0 + r]
+        if length(surf.params) == 5
+            low[3], high[3] = surf.params[4:5]
+        end
+    end
+    return low, high
 end
 
 
@@ -419,12 +451,12 @@ function surface_distance(surf::Surface, x, y, z, u, v, w)
     end
 
     #---------------------------------------------------------------------------
-    if surf.type == "inf"
+    if surf.type == :inf
         return Inf
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "px"
-        X = params[1]
+    elseif surf.type == :px
+        X = surf.params[1]
         d = (X - x) / u
         if d < 0
             return Inf
@@ -433,8 +465,8 @@ function surface_distance(surf::Surface, x, y, z, u, v, w)
         end
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "py"
-        Y = params[1]
+    elseif surf.type == :py
+        Y = surf.params[1]
         d = (Y - y) / v
         if d < 0
             return Inf
@@ -443,8 +475,8 @@ function surface_distance(surf::Surface, x, y, z, u, v, w)
         end
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "pz"
-        Z = params[1]
+    elseif surf.type == :pz
+        Z = surf.params[1]
         d = (Z - z) / w
         if d < 0
             return Inf
@@ -453,8 +485,8 @@ function surface_distance(surf::Surface, x, y, z, u, v, w)
         end
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "planeEQ"
-        A, B, C, D = params
+    elseif surf.type == :planeEQ
+        A, B, C, D = surf.params
         d = -(D + A*x + B*y + C*z) / (A*u + B*v + C*w)
         if d < 0
             return Inf
@@ -463,8 +495,8 @@ function surface_distance(surf::Surface, x, y, z, u, v, w)
         end
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "planePts"
-        x1, y1, z1, x2, y2, z2, x3, y3, z3 = params
+    elseif surf.type == :planePts
+        x1, y1, z1, x2, y2, z2, x3, y3, z3 = surf.params
         A = y2*z3 - y3*z2 - y1*(z3 - z2) + z1*(y3 - y2)
         B = z2*x3 - z3*x2 - z1*(x3 - x2) + x1*(z3 - z2)
         C = x2*y3 - x3*y2 - x1*(y3 - y2) + y1*(x3 - x2)
@@ -477,7 +509,7 @@ function surface_distance(surf::Surface, x, y, z, u, v, w)
         end
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "box"
+    elseif surf.type == :box
         x1, x2, y1, y2, z1, z2 = surf.params
         dx1 = (x1 - x) / u
         dx2 = (x2 - x) / u
@@ -490,7 +522,7 @@ function surface_distance(surf::Surface, x, y, z, u, v, w)
         return minimum(distances)
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "cylz" || surf.type == "cyl"
+    elseif surf.type == :cylz || surf.type == :cyl
         if length(surf.params) == 3
             x0, y0, r = surf.params
             z0 = -Inf
@@ -519,42 +551,43 @@ Surface Inside
 =#
 
 function surface_inside(surf::Surface, x::Number, y::Number, z::Number)
-
-    # Do all transformations in reverse order to the coordinates
-    for idx = length(surf.trans):-1:1
-        transID = surf.trans[idx]
-        trans = Trans_Table[transID]
-        x, y, z = transform(trans, -1, x, y, z)
+    # Most surfaces have no transformations, and checking first keeps them fast
+    if isempty(surf.trans)
+        return inside_untransformed(surf, x, y, z)
     end
+    return inside_untransformed(surf, undo_transformations(surf.trans, x, y, z)...)
+end
+
+function inside_untransformed(surf::Surface, x::Number, y::Number, z::Number)
 
     #---------------------------------------------------------------------------
-    if surf.type == "inf"
+    if surf.type == :inf
         return true
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "px"
-        X = params[1]
+    elseif surf.type == :px
+        X = surf.params[1]
         return x <= X
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "py"
-        Y = params[1]
+    elseif surf.type == :py
+        Y = surf.params[1]
         return y <= Y
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "pz"
-        Z = params[1]
+    elseif surf.type == :pz
+        Z = surf.params[1]
         return z <= Z
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "planeEQ"
-        A, B, C, D = params
+    elseif surf.type == :planeEQ
+        A, B, C, D = surf.params
         val = A*x + B*y + C*z + D
         return (val <= 0)
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "planePts"
-        x1, y1, z1, x2, y2, z2, x3, y3, z3 = params
+    elseif surf.type == :planePts
+        x1, y1, z1, x2, y2, z2, x3, y3, z3 = surf.params
         A = y2*z3 - y3*z2 - y1*(z3 - z2) + z1*(y3 - y2)
         B = z2*x3 - z3*x2 - z1*(x3 - x2) + x1*(z3 - z2)
         C = x2*y3 - x3*y2 - x1*(y3 - y2) + y1*(x3 - x2)
@@ -563,7 +596,7 @@ function surface_inside(surf::Surface, x::Number, y::Number, z::Number)
         return (val <= 0)
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "box"
+    elseif surf.type == :box
         x1, x2, y1, y2, z1, z2 = surf.params
         # X bounds
         if (x1 > x2)
@@ -610,7 +643,7 @@ function surface_inside(surf::Surface, x::Number, y::Number, z::Number)
         return true
 
     #---------------------------------------------------------------------------
-    elseif surf.type == "cylz" || surf.type == "cyl"
+    elseif surf.type == :cylz || surf.type == :cyl
         if length(surf.params) == 3
             x0, y0, r = surf.params
             z0 = -Inf

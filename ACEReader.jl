@@ -529,9 +529,10 @@ list_reactions(t::ACETable) = list_reactions(stdout, t)
 
 
 """
-    group_xs(xs, E_grid) -> Float64
+    group_xs(xs, E_grid) -> Vector{Float64}
 
-Returns group microscopic cross sections for an energy grid.
+Returns group microscopic cross sections for an energy grid. `E_grid` is in
+descending order, so the first group is the highest energy.
 """
 function group_xs(xs::CrossSection, E_grid)
     x, y = xs.energy, xs.sigma
@@ -539,9 +540,10 @@ function group_xs(xs::CrossSection, E_grid)
     pushfirst!(log_normalized, log(x[2]/x[1]))
     push!(log_normalized, log(x[end]/x[end-1]))
     yx = y .* log_normalized
+    issorted(E_grid, rev = true) || throw(ArgumentError("E_grid must be descending"))
     i_bound = searchsortedfirst.(Ref(x), E_grid)
-    yx_sums = sum.(yx[i_bound[i] : i_bound[i+1]] for i = 1:length(E_grid)-1)
-    return yx_sums ./ log.(E_grid[2:end] ./ E_grid[1:end-1])
+    yx_sums = sum.(yx[i_bound[i+1] : i_bound[i]] for i = 1:length(E_grid)-1)
+    return yx_sums ./ log.(E_grid[1:end-1] ./ E_grid[2:end])
 end
 
 

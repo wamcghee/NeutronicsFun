@@ -3,11 +3,12 @@ Collapse ACE tables into the group constants of a diffusion solver.
 
 Conventions
     Energies are in eV, cross sections in barns.
-    E_grid holds the group boundaries in ASCENDING order.
-    Group 1 is the HIGHEST energy group, so S_i->j with j > i is a transfer to
-    a lower energy. Every array returned here is in that order.
+    E_grid holds the group boundaries in DESCENDING order. Group g lies between
+    E_grid[g] (top) and E_grid[g+1] (bottom), so group 1 is the highest energy
+    and S[i, j] with j > i is a transfer to a lower energy. Every array over
+    groups is in that order. The energies inside an ACE table are ascending.
     Averages use a 1/E flux with no self-shielding. If a temperature is given,
-    the lowest group is thermal and uses a Maxwellian flux instead.
+    the last group is thermal and uses a Maxwellian flux instead.
 
 Block names in the comments (NU, LAND, AND, LDLW, DLW) are from the ACE format
 specification, https://github.com/NuclearData/ACEFormat
@@ -31,8 +32,8 @@ function group_average(E, sigma, groups, T_thermal = nothing)
 
     :param E: ascending energies in eV. Must include every group boundary
     :param sigma: value at each energy
-    :param groups: ascending group boundaries in eV
-    :param T_thermal: neutron temperature in K of the lowest group, or nothing
+    :param groups: descending group boundaries in eV
+    :param T_thermal: neutron temperature in K of the last group, or nothing
     to use a 1/E flux there too
     :return: Vector of averages, highest energy group first
     =#
@@ -42,9 +43,9 @@ function group_average(E, sigma, groups, T_thermal = nothing)
 
     averages = zeros(length(groups) - 1)
     for g in eachindex(averages)
-        flux = g == 1 && !isnothing(T_thermal) ? maxwellian : slowing_down
-        first = searchsortedfirst(E, groups[g])
-        last = searchsortedfirst(E, groups[g+1])
+        flux = g == length(averages) && !isnothing(T_thermal) ? maxwellian : slowing_down
+        first = searchsortedfirst(E, groups[g+1])
+        last = searchsortedfirst(E, groups[g])
         total_flux = 0.0
         for k = first:last-1
             du = log(E[k+1] / E[k])
@@ -53,7 +54,7 @@ function group_average(E, sigma, groups, T_thermal = nothing)
         end
         averages[g] /= total_flux
     end
-    return reverse(averages)
+    return averages
 end
 
 
@@ -61,9 +62,10 @@ function integration_grid(table::ACETable, E_grid, points_per_group)
     #=
     The table's own energies, the group boundaries, and evenly spaced points in
     log(E). The extra points resolve scattering just above a group boundary.
+    Returned in ascending order, like the table's energies.
     =#
-    inside = filter(E -> E_grid[1] < E < E_grid[end], table.energy)
-    extra = [exp.(range(log(E_grid[g]), log(E_grid[g+1]), length=points_per_group+1))[2:end-1]
+    inside = filter(E -> E_grid[end] < E < E_grid[1], table.energy)
+    extra = [exp.(range(log(E_grid[g+1]), log(E_grid[g]), length=points_per_group+1))[2:end-1]
              for g = 1:length(E_grid)-1]
     return sort!(unique!(vcat(inside, E_grid, extra...)))
 end
@@ -253,8 +255,8 @@ end
 function add_scattering!(scatter, E, sigma, probability_below, E_grid)
     #=
     Add one reaction to scatter[k, h], the cross section at E[k] for scattering
-    into the h-th energy interval of E_grid (ascending). Neutrons that end below
-    E_grid[1] are kept in the lowest interval.
+    into group h. Neutrons that end below the last boundary of E_grid are kept in
+    the last group.
 
     :param probability_below: function (E, E_out) -> probability of leaving with
     less energy than E_out
@@ -262,10 +264,10 @@ function add_scattering!(scatter, E, sigma, probability_below, E_grid)
     for k in eachindex(E)
         sigma[k] > 0 || continue
         below = 0.0
-        for h = 1:size(scatter, 2)
-            # The last interval takes what is left
-            up_to = h == size(scatter, 2) || E_grid[h+1] >= E[k] ? 1.0 :
-                    probability_below(E[k], E_grid[h+1])
+        for h = size(scatter, 2):-1:1       # from the lowest energy up
+            # Group 1 takes what is left
+            up_to = h == 1 || E_grid[h] >= E[k] ? 1.0 :
+                    probability_below(E[k], E_grid[h])
             scatter[k, h] += sigma[k] * (up_to - below)
             below = up_to
             below == 1.0 && break
@@ -275,7 +277,7 @@ end
 
 function scattering_by_energy(table::ACETable, E, E_grid)
     #=
-    Cross section at each E for scattering into each interval of E_grid: elastic,
+    Cross section at each E for scattering into each group of E_grid: elastic,
     discrete levels, continuum inelastic, and others that emit neutrons.
     (n,2n) and similar count as one neutron out, so that absorption plus
     scattering equals the total cross section.
@@ -316,8 +318,8 @@ function micro_group_xs(table::ACETable, E_grid; T_thermal = nothing,
     Microscopic group cross sections of one nuclide, in barns.
 
     :param table: ACETable of the nuclide
-    :param E_grid: ascending group boundaries in eV
-    :param T_thermal: neutron temperature in K if the lowest group is thermal
+    :param E_grid: descending group boundaries in eV
+    :param T_thermal: neutron temperature in K if the last group is thermal
     :return: named tuple, group 1 being the highest energy
         TR[i]    transport: total - (mean elastic scattering cosine) * elastic
         A[i]     absorption: fission plus every reaction that emits no neutron
@@ -325,8 +327,8 @@ function micro_group_xs(table::ACETable, E_grid; T_thermal = nothing,
         S[i, j]  scattering from group i into group j
     =#
     G = length(E_grid) - 1
-    issorted(E_grid) || throw(ArgumentError("E_grid must be ascending"))
-    table.energy[1] <= E_grid[1] && E_grid[end] <= table.energy[end] ||
+    issorted(E_grid, rev = true) || throw(ArgumentError("E_grid must be descending"))
+    table.energy[1] <= E_grid[end] && E_grid[1] <= table.energy[end] ||
         throw(ArgumentError("E_grid goes beyond the data of $(table.zaid)"))
     E = integration_grid(table, E_grid, points_per_group)
     sigma(MT) = interpolate_xs(table.reactions[MT], E)
@@ -349,7 +351,7 @@ function micro_group_xs(table::ACETable, E_grid; T_thermal = nothing,
     scatter = scattering_by_energy(table, E, E_grid)
     S = zeros(G, G)
     for h = 1:G
-        S[:, G+1-h] = average(scatter[:, h])
+        S[:, h] = average(scatter[:, h])
     end
 
     return (TR = average(transport),
