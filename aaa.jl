@@ -231,7 +231,9 @@ z_point = z_grid[1:end-1] + dz/2
 
 
 println("Getting materials in mesh")
-material_mesh = [Cell_Table[get_cell_ID("Root", x, y, z)].fill for x in x_point, y in y_point, z in z_point]
+material_mesh = [
+	Cell_Table[get_cell_ID("Root", x, y, z)
+	].fill for x in x_point, y in y_point, z in z_point]
 
 println("Getting diffusion coefficients")
 Dx_mesh = [XS_Table[material_mesh[x, y, z]]["D_$Ei"]*Ax[y,z]/dx[x] for x in 1:nx, y in 1:ny, z in 1:nz, Ei in 1:nE]
@@ -248,6 +250,27 @@ Dz_hat_mesh = zeros(nx, ny, nz+1, nE)
 Dz_hat_mesh[:, :, 2:end-1, :] = 
 	(2*Dz_mesh[:,:,1:end-1,:].*Dz_mesh[:,:,2:end,:]) ./ (Dz_mesh[:,:,1:end-1,:].+Dz_mesh[:,:,2:end,:])
 
+
+# Albedo of each outer face: 1.0 = reflective, 0.0 = vacuum, -1.0 = zero flux
+albedo = Dict(
+	"x-" => 1.0, 
+	"x+" => 1.0, 
+	"y-" => 1.0, 
+	"y+" => 1.0, 
+	"z-" => 1.0, 
+	"z+" => 1.0)
+
+# Coupling between a boundary cell's center and the outside
+function boundary_coupling(D_mesh, Area, beta)
+	return 1 ./ (1 ./ (2*D_mesh) .+ (2*(1 + beta)/(1 - beta)) ./ Area)
+end
+
+Dx_hat_mesh[1, :, :, :]   = boundary_coupling(Dx_mesh[1, :, :, :],   Ax, albedo["x-"])
+Dx_hat_mesh[end, :, :, :] = boundary_coupling(Dx_mesh[end, :, :, :], Ax, albedo["x+"])
+Dy_hat_mesh[:, 1, :, :]   = boundary_coupling(Dy_mesh[:, 1, :, :],   Ay, albedo["y-"])
+Dy_hat_mesh[:, end, :, :] = boundary_coupling(Dy_mesh[:, end, :, :], Ay, albedo["y+"])
+Dz_hat_mesh[:, :, 1, :]   = boundary_coupling(Dz_mesh[:, :, 1, :],   Az, albedo["z-"])
+Dz_hat_mesh[:, :, end, :] = boundary_coupling(Dz_mesh[:, :, end, :], Az, albedo["z+"])
 
 println("Building utilities for matrix")
 
@@ -369,6 +392,5 @@ function solve_k(A, M; w = 1.85, tol = 1e-5, max_iter = 2000)
 end
 
 k, Phi = solve_k(A, M)
-
 
 Flux = permutedims(reshape(Phi, (nE, nz, ny, nx)), (4, 3, 2, 1))
