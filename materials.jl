@@ -100,7 +100,7 @@ mutable struct Material
     color::Vector{Int64}
 end
 
-Material_Table = Dict()
+const Material_Table = Dict{String, Material}()
 
 function define_Material(;
     ID::String = "",
