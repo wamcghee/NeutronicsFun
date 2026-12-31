@@ -10,6 +10,8 @@ using .group_constants
 include("./geometry.jl")
 using .geometry
 using PyPlot
+using SparseArrays
+using LinearAlgebra
 
 gas_dens_MPa = 10 * (300/865) * 6.022e23 / 22.4 / 1000
 
@@ -194,17 +196,20 @@ println("Making plot 2")
 figure()
 plot_universe("Root", "x", -10, y_min, y_max, 100, z_min, z_max, 100)
 
+
+println("Building mesh")
+
 x_grid = vcat(
-	collect(x_min:5:-r_core), 
-	collect(-r_core:2:r_core), 
+	collect(x_min:5:-r_core-5), 
+	collect(-r_core:2:r_core-2), 
 	collect(r_core:5:x_max))
 y_grid = vcat(
-	collect(y_min:5:-r_core), 
-	collect(-r_core:2:r_core), 
+	collect(y_min:5:-r_core-5), 
+	collect(-r_core:2:r_core-2), 
 	collect(r_core:5:y_max))
 z_grid = vcat(
-	collect(z_min:5:-r_core), 
-	collect(-r_core:2:r_core), 
+	collect(z_min:5:-r_core-5), 
+	collect(-r_core:2:r_core-2), 
 	collect(r_core:5:z_max))
 
 nx = length(x_grid)-1
@@ -216,9 +221,35 @@ dx = diff(x_grid)
 dy = diff(y_grid)
 dz = diff(z_grid)
 
+Ax = [y * z for y in dy, z in dz];
+Ay = [x * z for x in dx, z in dz];
+Az = [x * y for x in dx, y in dy];
+
 x_point = x_grid[1:end-1] + dx/2
 y_point = y_grid[1:end-1] + dy/2
 z_point = z_grid[1:end-1] + dz/2
+
+
+println("Getting materials in mesh")
+material_mesh = [Cell_Table[get_cell_ID("Root", x, y, z)].fill for x in x_point, y in y_point, z in z_point]
+
+println("Getting diffusion coefficients")
+Dx_mesh = [XS_Table[material_mesh[x, y, z]]["D_$Ei"]*Ax[y,z]/dx[x] for x in 1:nx, y in 1:ny, z in 1:nz, Ei in 1:nE]
+Dy_mesh = [XS_Table[material_mesh[x, y, z]]["D_$Ei"]*Ay[x,z]/dy[y] for x in 1:nx, y in 1:ny, z in 1:nz, Ei in 1:nE]
+Dz_mesh = [XS_Table[material_mesh[x, y, z]]["D_$Ei"]*Az[x,y]/dz[z] for x in 1:nx, y in 1:ny, z in 1:nz, Ei in 1:nE]
+
+Dx_hat_mesh = zeros(nx+1, ny, nz, nE)
+Dx_hat_mesh[2:end-1, :, :, :] = 
+	(2*Dx_mesh[1:end-1,:,:,:].*Dx_mesh[2:end,:,:,:]) ./ (Dx_mesh[1:end-1,:,:,:].+Dx_mesh[2:end,:,:,:])
+Dy_hat_mesh = zeros(nx, ny+1, nz, nE)
+Dy_hat_mesh[:, 2:end-1, :, :] = 
+	(2*Dy_mesh[:,1:end-1,:,:].*Dy_mesh[:,2:end,:,:]) ./ (Dy_mesh[:,1:end-1,:,:].+Dy_mesh[:,2:end,:,:])
+Dz_hat_mesh = zeros(nx, ny, nz+1, nE)
+Dz_hat_mesh[:, :, 2:end-1, :] = 
+	(2*Dz_mesh[:,:,1:end-1,:].*Dz_mesh[:,:,2:end,:]) ./ (Dz_mesh[:,:,1:end-1,:].+Dz_mesh[:,:,2:end,:])
+
+
+println("Building utilities for matrix")
 
 function matrix_idx(xi, yi, zi, Ei)
 	return Ei + (zi - 1)*nE + (yi - 1)*nE*nz + (xi - 1)*nE*nz*ny
@@ -227,6 +258,7 @@ end
 Ai_indexes = Int64[]
 Aj_indexes = Int64[]
 A_values = Float64[]
+
 Mi_indexes = Int64[]
 Mj_indexes = Int64[]
 M_values = Float64[]
@@ -243,40 +275,101 @@ function set_M(i, j, value)
 	push!(M_values, value)
 end
 
-
 println("Writing matrices")
 for xi = 1:nx
-	x = (x_grid[xi] + x_grid[xi+1])
 	for yi = 1:ny
 		for zi = 1:nz
 			# Determine material
-			cell_ID = get_cell_ID("Root", x_point[xi], y_point[yi], z_point[zi])
-            material_ID = Cell_Table[cell_ID].fill
+			material_ID = material_mesh[xi, yi, zi]
+
 			for Ei = 1:nE
-				x = XS_Table[material_ID]["D_$Ei"]
 				idx = matrix_idx(xi, yi, zi, Ei)
-				set_A(matrix_idx(xi, yi, zi, Ei), matrix_idx(xi, yi, zi, Ei), 1)
+				V = dx[xi]*Ax[yi, zi]
+				
+				# A diagonal
+				value = 0
+				value += V*(XS_Table[material_ID]["A_$Ei"] + sum([XS_Table[material_ID]["S_$(Ei)->$(Ej)"] for Ej = Ei+1:nE]; init=0.0))
+				value += Dx_hat_mesh[xi,yi,zi,Ei] + Dx_hat_mesh[xi+1,yi,zi,Ei] + Dy_hat_mesh[xi,yi,zi,Ei] + Dy_hat_mesh[xi,yi+1,zi,Ei] + Dz_hat_mesh[xi,yi,zi,Ei] + Dz_hat_mesh[xi,yi,zi+1,Ei]
+				set_A(idx, idx, value)
+
+				# x-
+				if xi > 1
+					set_A(idx, matrix_idx(xi-1, yi, zi, Ei), -Dx_hat_mesh[xi, yi, zi, Ei])
+				end
+				# x+
+				if xi < nx
+					set_A(idx, matrix_idx(xi+1, yi, zi, Ei), -Dx_hat_mesh[xi+1, yi, zi, Ei])
+				end
+
+				# y-
+				if yi > 1
+					set_A(idx, matrix_idx(xi, yi-1, zi, Ei), -Dy_hat_mesh[xi, yi, zi, Ei])
+				end
+				# y+
+				if yi < ny
+					set_A(idx, matrix_idx(xi, yi+1, zi, Ei), -Dy_hat_mesh[xi, yi+1, zi, Ei])
+				end
+
+				# z-
+				if zi > 1
+					set_A(idx, matrix_idx(xi, yi, zi-1, Ei), -Dz_hat_mesh[xi, yi, zi, Ei])
+				end
+				# z+
+				if zi < nz
+					set_A(idx, matrix_idx(xi, yi, zi+1, Ei), -Dz_hat_mesh[xi, yi, zi+1, Ei])
+				end
+
+				# Downscattering
+				for Ej = Ei+1 : nE
+					set_A(matrix_idx(xi, yi, zi, Ej), idx, V*XS_Table[material_ID]["S_$(Ei)->$(Ej)"])
+				end
+
+				# Fission
+				set_M(matrix_idx(xi, yi, zi, 1), idx, V*XS_Table[material_ID]["NF_$(Ei)"])
+
 			end
 		end
 	end
 	println(xi/nx)
 end
 
+println("Generating sparse matrices")
 A = sparse(Ai_indexes, Aj_indexes, A_values)
 dropzeros!(A)
+set_M(size(A)[1], size(A)[2], 0.0)
 M = sparse(Mi_indexes, Mj_indexes, M_values)
-dropzeros!(M)
 
-#=
-    for bin = 1:bins(zone)
-            n = n + 1;
-            A(n, n) = dxs(n)*(A1 + S12); % Diagonal, fast
-            A(n + bins_total, n + bins_total) = dxs(n)*A2; % Diagonal, thermal
-            A(n + bins_total, n) = -dxs(n)*S12; % Scattering into thermal
-            M(n, n) = dxs(n)*NF1; % Fast fission
-            M(n, n + bins_total) = dxs(n)*NF2; % Thermal fission
-            D(n) = D1/dxs(n); % Diffusion, fast
-            D(n + bins_total) = D2/dxs(n); % Diffusion, thermal
-        end        
-    end
-=#
+
+println("Solving")
+L = tril(A)
+U = triu(A, 1)
+
+Phi = ones(nx*ny*nz*nE)
+MPhi = M*Phi
+denom = sum(MPhi)
+k = 1
+dk = 1
+conv = 1
+
+iter = 0
+
+while conv > 0.00001
+	Phi_new = L \ ((1/k)*M*Phi - U*Phi)
+	Phi_new = [maximum([n, 0]) for n in Phi_new]
+	MPhi_new = M*Phi_new
+	numer = sum(MPhi_new)
+	k_new = numer/denom
+	conv = abs(k_new/k - 1)
+	Phi = Phi_new
+	demon = numer
+	MPhi = MPhi_new
+	k = k_new
+	iter += 1
+	println("Iteration $(iter): $(k)")
+	if iter > 500
+		break
+	end
+end
+
+
+Flux = permutedims(reshape(Phi, (nE, nz, ny, nx)), (4, 3, 2, 1))
